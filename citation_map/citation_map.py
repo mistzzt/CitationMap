@@ -2,6 +2,7 @@
 # All rights reserved.
 import folium
 import itertools
+import logging
 import pandas as pd
 import os
 import pickle
@@ -10,13 +11,47 @@ import re
 import random
 import time
 
+logger = logging.getLogger(__name__)
+
 from geopy.geocoders import Nominatim
 from multiprocessing import Pool
 from scholarly import scholarly, ProxyGenerator
+from scholarly.author_parser import AuthorParser
 from tqdm import tqdm
 from typing import Any, List, Tuple, Optional
 
-from .scholarly_support import get_citing_author_ids_and_citing_papers, get_organization_name, NO_AUTHOR_FOUND_STR, KNOWN_AFFILIATION_DICT
+from .scholarly_support import (
+    get_author_profile_soup,
+    get_citing_author_ids_and_citing_papers,
+    get_organization_name,
+    NO_AUTHOR_FOUND_STR,
+    KNOWN_AFFILIATION_DICT,
+)
+
+
+def _load_author_profile(scholar_id: str, sections: Optional[List[str]] = None) -> dict:
+    sections = sections or ["basics"]
+    logger.debug("Loading author profile for %s (sections=%s)", scholar_id, sections)
+    soup = get_author_profile_soup(scholar_id)
+    result = _fill_author_from_soup(scholar_id, soup, sections=sections)
+    logger.debug("Loaded author profile for %s via browser", scholar_id)
+    return result
+
+
+def _fill_author_from_soup(scholar_id: str, soup, sections: Optional[List[str]] = None) -> dict:
+    sections = sections or ["basics"]
+    nav = scholarly._Scholarly__nav
+    author_parser = AuthorParser(nav)
+    author = author_parser.get_author(scholar_id)
+    for section in sections:
+        if section not in author_parser._sections or section in author["filled"]:
+            continue
+        if section == "publications":
+            author_parser._fill_publications(soup, author)
+        else:
+            getattr(author_parser, f"_fill_{section}")(soup, author)
+        author["filled"].append(section)
+    return author
 
 
 def find_all_citing_authors(scholar_id: str, num_processes: int = 16) -> List[Tuple[str]]:
@@ -25,8 +60,7 @@ def find_all_citing_authors(scholar_id: str, num_processes: int = 16) -> List[Tu
     Step 2. Find all citing authors.
     '''
     # Find Google Scholar Profile using Scholar ID.
-    author = scholarly.search_author_id(scholar_id)
-    author = scholarly.fill(author, sections=['publications'])
+    author = _load_author_profile(scholar_id, sections=['publications'])
     publications = author['publications']
     print('Author profile found, with %d publications.\n' % len(publications))
 
@@ -365,7 +399,7 @@ def __affiliations_from_authors_conservative(citing_author_paper_info: str):
         return (NO_AUTHOR_FOUND_STR, citing_paper_title, cited_paper_title, NO_AUTHOR_FOUND_STR)
 
     time.sleep(random.uniform(1, 5))  # Random delay to reduce risk of being blocked.
-    citing_author = scholarly.search_author_id(citing_author_id)
+    citing_author = _load_author_profile(citing_author_id)
 
     if 'organization' in citing_author:
         try:
@@ -386,7 +420,7 @@ def __affiliations_from_authors_aggressive(citing_author_paper_info: str):
         return (NO_AUTHOR_FOUND_STR, citing_paper_title, cited_paper_title, NO_AUTHOR_FOUND_STR)
 
     time.sleep(random.uniform(1, 5))  # Random delay to reduce risk of being blocked.
-    citing_author = scholarly.search_author_id(citing_author_id)
+    citing_author = _load_author_profile(citing_author_id)
     if 'affiliation' in citing_author:
         return (citing_author['name'], citing_paper_title, cited_paper_title, citing_author['affiliation'])
     return None

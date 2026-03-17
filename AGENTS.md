@@ -14,9 +14,12 @@ uv sync
 
 # Run the demo
 uv run python demo/demo.py
+
+# Run tests
+uv run pytest tests/ -v
 ```
 
-There is no test suite, linter, or CI/CD pipeline configured.
+There is no linter or CI/CD pipeline configured.
 
 ## Architecture
 

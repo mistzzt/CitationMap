@@ -1,10 +1,12 @@
 # Copyright (c) 2024 Chen Liu
 # All rights reserved.
 import random
+import sys
 import time
 from bs4 import BeautifulSoup
+from pathlib import Path
 from typing import List
-import undetected_chromedriver as uc
+from patchright.sync_api import sync_playwright
 
 NO_AUTHOR_FOUND_STR = 'No_author_found'
 
@@ -22,29 +24,65 @@ KNOWN_AFFILIATION_DICT = {
     'oracle': ('Travis', 'Austin', 'Texas', 'USA', 30.242913, -97.721641)
 }
 
-global_driver = None
+_global_playwright = None
+_global_context = None
+_global_page = None
 
-def get_driver():
-    global global_driver
-    if global_driver is None:
-        global_driver = uc.Chrome()
+
+def _get_data_dir() -> Path:
+    if sys.platform == "darwin":
+        return Path.home() / "Library/Application Support/CitationMap"
+    elif sys.platform.startswith("linux"):
+        return Path.home() / ".config/CitationMap"
+    else:
+        return Path.home() / ".citationmap"
+
+
+def _get_page():
+    global _global_playwright, _global_context, _global_page
+    if _global_page is None:
+        _global_playwright = sync_playwright().start()
+        data_dir = _get_data_dir()
+        data_dir.mkdir(parents=True, exist_ok=True)
+        _global_context = _global_playwright.chromium.launch_persistent_context(
+            str(data_dir),
+            headless=False,
+        )
+        _global_page = _global_context.new_page()
         print("[INFO] Browser opened. You can solve CAPTCHAs (if prompted) in the browser window.")
         print("[INFO] KEEP THE POP-UP BROWSER OPEN until the CitationMap program is complete.")
-    return global_driver
+    return _global_page
 
-def wait_for_captcha(driver):
+
+def soup_contains_bot_challenge(soup: BeautifulSoup) -> bool:
+    page_text = soup.get_text(" ", strip=True).lower()
+    return any(
+        marker in page_text for marker in (
+            "please show you're not a robot",
+            "can't verify that you're not a robot",
+            "not a robot",
+            "captcha",
+        )
+    )
+
+
+def is_valid_author_profile_soup(soup: BeautifulSoup) -> bool:
+    return soup.find("div", id="gsc_prf_in") is not None
+
+def wait_for_captcha(page):
     '''
     Wait for user to solve CAPTCHA if present.
     '''
-    page_source = driver.page_source
-    if 'CAPTCHA' in page_source or 'not a robot' in page_source:
+    while True:
+        soup = BeautifulSoup(page.content(), 'html.parser')
+        if not soup_contains_bot_challenge(soup):
+            return
         print("\n" + "="*60)
         print("CAPTCHA DETECTED! Please solve it in the browser.")
         print("Press Enter here after you've solved it...")
         print("="*60)
         input()  # Wait for user to press Enter
         time.sleep(1)
-    return
 
 def get_html_per_citation_page(soup) -> List[str]:
     '''
@@ -86,15 +124,15 @@ def get_citing_author_ids_and_citing_papers(paper_url: str) -> List[str]:
     '''
     citing_authors_and_citing_papers = []
 
-    driver = get_driver()
+    page = _get_page()
     time.sleep(random.uniform(1, 5))  # Random delay to reduce risk of being blocked.
 
     # Search the url of all citing papers.
-    driver.get(paper_url)
-    wait_for_captcha(driver)
+    page.goto(paper_url)
+    wait_for_captcha(page)
 
     # Get the HTML data.
-    soup = BeautifulSoup(driver.page_source, 'html.parser')
+    soup = BeautifulSoup(page.content(), 'html.parser')
 
     # Check for common indicators of blocking
     if 'Access Denied' in soup.text or 'Forbidden' in soup.text:
@@ -115,9 +153,9 @@ def get_citing_author_ids_and_citing_papers(paper_url: str) -> List[str]:
             next_url = 'https://scholar.google.com' + navigation['href']
             time.sleep(random.uniform(1, 5))  # Random delay to reduce risk of being blocked.
 
-            driver.get(next_url)
-            wait_for_captcha(driver)
-            soup = BeautifulSoup(driver.page_source, 'html.parser')
+            page.goto(next_url)
+            wait_for_captcha(page)
+            soup = BeautifulSoup(page.content(), 'html.parser')
             citing_authors_and_citing_papers += get_html_per_citation_page(soup)
         else:
             continue
@@ -129,18 +167,32 @@ def get_organization_name(organization_id: str) -> str:
     Get the official name of the organization defined by the unique Google Scholar organization ID.
     '''
 
-    driver = get_driver()
+    page = _get_page()
     time.sleep(random.uniform(1, 5))  # Random delay to reduce risk of being blocked.
 
     url = f'https://scholar.google.com/citations?view_op=view_org&org={organization_id}&hl=en'
 
     time.sleep(random.uniform(1, 5))  # Random delay to reduce risk of being blocked.
 
-    driver.get(url)
-    wait_for_captcha(driver)
+    page.goto(url)
+    wait_for_captcha(page)
 
-    soup = BeautifulSoup(driver.page_source, 'html.parser')
+    soup = BeautifulSoup(page.content(), 'html.parser')
     tag = soup.find('h2', {'class': 'gsc_authors_header'})
     if not tag:
         raise Exception(f'When getting organization name, failed to parse {url}.')
     return tag.text.replace('Learn more', '').strip()
+
+
+def get_author_profile_soup(author_id: str) -> BeautifulSoup:
+    page = _get_page()
+    time.sleep(random.uniform(1, 5))
+
+    url = f'https://scholar.google.com/citations?hl=en&user={author_id}&pagesize=100'
+    page.goto(url)
+    wait_for_captcha(page)
+
+    soup = BeautifulSoup(page.content(), 'html.parser')
+    if not is_valid_author_profile_soup(soup):
+        raise Exception(f'Failed to load author profile in browser for {url}.')
+    return soup
