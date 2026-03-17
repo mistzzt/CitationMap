@@ -4,7 +4,7 @@ import random
 import time
 from bs4 import BeautifulSoup
 from typing import List
-from selenium import webdriver
+import undetected_chromedriver as uc
 
 NO_AUTHOR_FOUND_STR = 'No_author_found'
 
@@ -27,7 +27,7 @@ global_driver = None
 def get_driver():
     global global_driver
     if global_driver is None:
-        global_driver = webdriver.Chrome()
+        global_driver = uc.Chrome()
         print("[INFO] Browser opened. You can solve CAPTCHAs (if prompted) in the browser window.")
         print("[INFO] KEEP THE POP-UP BROWSER OPEN until the CitationMap program is complete.")
     return global_driver
