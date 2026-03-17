@@ -21,6 +21,7 @@ dependencies = [
     "pycountry>=24.6.1",
     "scholarly>=1.7.11",
     "selenium>=4.36.0",
+    "setuptools>=82.0.1",
     "tqdm>=4.67.3",
     "undetected-chromedriver>=3.5.5",
 ]
