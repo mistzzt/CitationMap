@@ -211,7 +211,7 @@ def affiliation_invalid(affiliation_name: str) -> bool:
             return True
     return False
 
-def affiliation_text_to_geocode(author_paper_affiliation_tuple_list: List[Tuple[str]], max_attempts: int = 3) -> List[Tuple[str]]:
+def affiliation_text_to_geocode(author_paper_affiliation_tuple_list: List[Tuple[str]], max_attempts: int = 3, geocode_cache_path: str = None) -> List[Tuple[str]]:
     '''
     Step 4: Convert affiliations in plain text to Geocode.
     '''
@@ -220,6 +220,12 @@ def affiliation_text_to_geocode(author_paper_affiliation_tuple_list: List[Tuple[
     # we are explicitly asked not to submit bulk requests on multiple threads.
     # Therefore, we will keep it to a loop instead of multiprocessing.
     geolocator = Nominatim(user_agent='citation_mapper', timeout=10)
+
+    # Load geocode cache: maps affiliation_name -> (latitude, longitude, county, city, state, country)
+    geocode_cache = {}
+    if geocode_cache_path is not None and os.path.exists(geocode_cache_path):
+        geocode_cache = load_cache(geocode_cache_path)
+        print('Loaded geocode cache with %d entries from %s.' % (len(geocode_cache), geocode_cache_path))
 
     # Find unique affiliations and record their corresponding entries.
     affiliation_map = {}
@@ -243,6 +249,15 @@ def affiliation_text_to_geocode(author_paper_affiliation_tuple_list: List[Tuple[
                 author_name, citing_paper_title, cited_paper_title, affiliation_name = author_paper_affiliation_tuple_list[entry_idx]
                 coordinates_and_info.append((author_name, citing_paper_title, cited_paper_title, affiliation_name,
                                             '', '', '', '', '', ''))
+        elif affiliation_name in geocode_cache:
+            # Use cached geocode result.
+            latitude, longitude, county, city, state, country = geocode_cache[affiliation_name]
+            corresponding_entries = affiliation_map[affiliation_name]
+            for entry_idx in corresponding_entries:
+                author_name, citing_paper_title, cited_paper_title, affiliation_name = author_paper_affiliation_tuple_list[entry_idx]
+                coordinates_and_info.append((author_name, citing_paper_title, cited_paper_title, affiliation_name,
+                                            latitude, longitude, county, city, state, country))
+            num_located_affiliations += 1
         else:
             # Directly enter information if the affiliation is known.
             geo_location = fill_known_affiliations(affiliation_name)
@@ -253,6 +268,7 @@ def affiliation_text_to_geocode(author_paper_affiliation_tuple_list: List[Tuple[
                     author_name, citing_paper_title, cited_paper_title, affiliation_name = author_paper_affiliation_tuple_list[entry_idx]
                     coordinates_and_info.append((author_name, citing_paper_title, cited_paper_title, affiliation_name,
                                                 latitude, longitude, county, city, state, country))
+                geocode_cache[affiliation_name] = (latitude, longitude, county, city, state, country)
                 # This location is successfully recorded.
                 num_located_affiliations += 1
             else:
@@ -281,12 +297,19 @@ def affiliation_text_to_geocode(author_paper_affiliation_tuple_list: List[Tuple[
                                 coordinates_and_info.append((author_name, citing_paper_title, cited_paper_title, affiliation_name,
                                                             geo_location.latitude, geo_location.longitude,
                                                             county, city, state, country))
+                            geocode_cache[affiliation_name] = (geo_location.latitude, geo_location.longitude, county, city, state, country)
                             # This location is successfully recorded.
                             num_located_affiliations += 1
                             break
                     except Exception:
                         time.sleep(2 ** attempt)  # Exponential backoff on errors (e.g., 429).
                         continue
+
+    # Save geocode cache.
+    if geocode_cache_path is not None and len(geocode_cache) > 0:
+        save_cache(geocode_cache, geocode_cache_path)
+        print('Saved geocode cache with %d entries to %s.' % (len(geocode_cache), geocode_cache_path))
+
     print('\nConverted %d/%d affiliations to Geocodes.' % (num_located_affiliations, num_total_affiliations))
     coordinates_and_info = [item for item in coordinates_and_info if item is not None]  # Filter out empty entries.
     return coordinates_and_info
@@ -617,7 +640,11 @@ def generate_citation_map(scholar_id: str,
             __print_author_and_affiliation(author_paper_affiliation_tuple_list)
 
         # NOTE: Step 4. Convert affiliations in plain text to Geocode.
-        coordinates_and_info = affiliation_text_to_geocode(author_paper_affiliation_tuple_list)
+        if cache_folder is not None:
+            geocode_cache_path = os.path.join(cache_folder, scholar_id, 'geocode_cache.pkl')
+        else:
+            geocode_cache_path = None
+        coordinates_and_info = affiliation_text_to_geocode(author_paper_affiliation_tuple_list, geocode_cache_path=geocode_cache_path)
         # Take unique tuples.
         coordinates_and_info = sorted(list(set(coordinates_and_info)))
 
