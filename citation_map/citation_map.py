@@ -298,17 +298,14 @@ def affiliation_text_to_geocode(author_paper_affiliation_tuple_list: List[Tuple[
                                                             geo_location.latitude, geo_location.longitude,
                                                             county, city, state, country))
                             geocode_cache[affiliation_name] = (geo_location.latitude, geo_location.longitude, county, city, state, country)
+                            if geocode_cache_path is not None:
+                                save_cache(geocode_cache, geocode_cache_path)
                             # This location is successfully recorded.
                             num_located_affiliations += 1
                             break
                     except Exception:
                         time.sleep(2 ** attempt)  # Exponential backoff on errors (e.g., 429).
                         continue
-
-    # Save geocode cache.
-    if geocode_cache_path is not None and len(geocode_cache) > 0:
-        save_cache(geocode_cache, geocode_cache_path)
-        print('Saved geocode cache with %d entries to %s.' % (len(geocode_cache), geocode_cache_path))
 
     print('\nConverted %d/%d affiliations to Geocodes.' % (num_located_affiliations, num_total_affiliations))
     coordinates_and_info = [item for item in coordinates_and_info if item is not None]  # Filter out empty entries.
