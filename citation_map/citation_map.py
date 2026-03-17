@@ -528,8 +528,14 @@ def generate_citation_map(scholar_id: str,
 
         if cache_folder is not None:
             cache_path = os.path.join(cache_folder, scholar_id, 'author_paper_affiliation_tuple_list.pkl')
+            incremental_cache_path = os.path.join(
+                cache_folder,
+                scholar_id,
+                'affiliation_lookup_cache_%s.pkl' % ('conservative' if affiliation_conservative else 'aggressive')
+            )
         else:
             cache_path = None
+            incremental_cache_path = None
 
         if cache_path is None or not os.path.exists(cache_path):
             print('No cache found for this author. Finding citing affiliations from scratch.\n')
@@ -537,8 +543,9 @@ def generate_citation_map(scholar_id: str,
             # NOTE: Step 2. Find all citing affiliations.
             print('Identifying affiliations using the %s approach.' % ('conservative' if affiliation_conservative else 'aggressive'))
             author_paper_affiliation_tuple_list = find_all_citing_affiliations(all_citing_author_paper_tuple_list,
-                                                                            num_processes=num_processes,
-                                                                            affiliation_conservative=affiliation_conservative)
+                                                                               num_processes=1,
+                                                                               affiliation_conservative=affiliation_conservative,
+                                                                               incremental_cache_path=incremental_cache_path)
             print('\nA total of %d citing affiliations recorded.\n' % len(author_paper_affiliation_tuple_list))
             # Take unique tuples.
             author_paper_affiliation_tuple_list = list(set(author_paper_affiliation_tuple_list))
