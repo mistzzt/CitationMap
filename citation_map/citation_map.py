@@ -64,27 +64,54 @@ def find_all_citing_authors(scholar_id: str, num_processes: int = 16) -> List[Tu
 
 def find_all_citing_affiliations(all_citing_author_paper_tuple_list: List[Tuple[str]],
                                  num_processes: int = 16,
-                                 affiliation_conservative: bool = False):
+                                 affiliation_conservative: bool = False,
+                                 incremental_cache_path: Optional[str] = None):
     '''
     Step 3. Find all citing affiliations.
     '''
+    assert num_processes == 1
     if affiliation_conservative:
         __affiliations_from_authors = __affiliations_from_authors_conservative
     else:
         __affiliations_from_authors = __affiliations_from_authors_aggressive
 
-    # Find all citing insitutions from all citing authors.
-    if num_processes > 1 and isinstance(num_processes, int):
-        with Pool(processes=num_processes) as pool:
-            author_paper_affiliation_tuple_list = list(tqdm(pool.imap(__affiliations_from_authors, all_citing_author_paper_tuple_list),
-                                                            desc='Finding citing affiliations from %d citing authors' % len(all_citing_author_paper_tuple_list),
-                                                            total=len(all_citing_author_paper_tuple_list)))
+    if incremental_cache_path is not None and os.path.exists(incremental_cache_path):
+        incremental_cache = load_cache(incremental_cache_path)
     else:
-        author_paper_affiliation_tuple_list = []
-        for author_and_paper in tqdm(all_citing_author_paper_tuple_list,
-                                     desc='Finding citing affiliations from %d citing authors' % len(all_citing_author_paper_tuple_list),
-                                     total=len(all_citing_author_paper_tuple_list)):
-            author_paper_affiliation_tuple_list.append(__affiliations_from_authors(author_and_paper))
+        incremental_cache = {}
+
+    # Find all citing insitutions from all citing authors.
+    author_paper_affiliation_tuple_list = []
+    for author_and_paper in tqdm(all_citing_author_paper_tuple_list,
+                                 desc='Finding citing affiliations from %d citing authors' % len(all_citing_author_paper_tuple_list),
+                                 total=len(all_citing_author_paper_tuple_list)):
+        citing_author_id, citing_paper_title, cited_paper_title = author_and_paper
+        if citing_author_id in incremental_cache:
+            cached_author_affiliation = incremental_cache[citing_author_id]
+            if cached_author_affiliation is None:
+                author_paper_affiliation_tuple_list.append(None)
+            else:
+                author_name, affiliation_string = cached_author_affiliation
+                author_paper_affiliation_tuple_list.append(
+                    (author_name, citing_paper_title, cited_paper_title, affiliation_string)
+                )
+            continue
+
+        try:
+            author_affiliation = __affiliations_from_authors(author_and_paper)
+        except Exception as e:
+            print('[Warning!] Failed to find affiliation for author %s: %s' % (citing_author_id, e))
+            continue
+
+        if author_affiliation is None:
+            incremental_cache[citing_author_id] = None
+        else:
+            author_name, _, _, affiliation_string = author_affiliation
+            incremental_cache[citing_author_id] = (author_name, affiliation_string)
+
+        if incremental_cache_path is not None:
+            save_cache(incremental_cache, incremental_cache_path)
+        author_paper_affiliation_tuple_list.append(author_affiliation)
 
     # Filter empty items.
     author_paper_affiliation_tuple_list = [item for item in author_paper_affiliation_tuple_list if item]
