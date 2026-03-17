@@ -219,7 +219,7 @@ def affiliation_text_to_geocode(author_paper_affiliation_tuple_list: List[Tuple[
     # NOTE: According to the Nominatim Usage Policy (https://operations.osmfoundation.org/policies/nominatim/),
     # we are explicitly asked not to submit bulk requests on multiple threads.
     # Therefore, we will keep it to a loop instead of multiprocessing.
-    geolocator = Nominatim(user_agent='citation_mapper')
+    geolocator = Nominatim(user_agent='citation_mapper', timeout=10)
 
     # Find unique affiliations and record their corresponding entries.
     affiliation_map = {}
@@ -256,11 +256,13 @@ def affiliation_text_to_geocode(author_paper_affiliation_tuple_list: List[Tuple[
                 # This location is successfully recorded.
                 num_located_affiliations += 1
             else:
-                for _ in range(max_attempts):
+                for attempt in range(max_attempts):
                     try:
+                        time.sleep(1)  # Nominatim usage policy: max 1 request/second.
                         geo_location = geolocator.geocode(affiliation_name)
                         if geo_location is not None:
                             # Get the full location metadata that includes county, city, state, country, etc.
+                            time.sleep(1)
                             location_metadata = geolocator.reverse(str(geo_location.latitude) + ',' + str(geo_location.longitude), language='en')
                             address = location_metadata.raw['address']
                             county, city, state, country = None, None, None, None
@@ -282,7 +284,8 @@ def affiliation_text_to_geocode(author_paper_affiliation_tuple_list: List[Tuple[
                             # This location is successfully recorded.
                             num_located_affiliations += 1
                             break
-                    except:
+                    except Exception:
+                        time.sleep(2 ** attempt)  # Exponential backoff on errors (e.g., 429).
                         continue
     print('\nConverted %d/%d affiliations to Geocodes.' % (num_located_affiliations, num_total_affiliations))
     coordinates_and_info = [item for item in coordinates_and_info if item is not None]  # Filter out empty entries.
