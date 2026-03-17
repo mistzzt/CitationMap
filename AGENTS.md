@@ -9,14 +9,11 @@ CitationMap is a Python tool that generates interactive HTML world maps showing 
 ## Commands
 
 ```bash
-# Install locally for development
-pip install -e .
-
-# Install from PyPI
-pip install citation-map --upgrade
+# Install dependencies and project in dev mode
+uv sync
 
 # Run the demo
-python demo/demo.py
+uv run python demo/demo.py
 ```
 
 There is no test suite, linter, or CI/CD pipeline configured.
