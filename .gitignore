@@ -16,3 +16,7 @@ data
 **/*.html
 
 *.local.json
+
+# Local secrets / direnv (keep .envrc.example tracked)
+.envrc
+.direnv

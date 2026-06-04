@@ -27,6 +27,7 @@ from .scholarly_support import (
     NO_AUTHOR_FOUND_STR,
     KNOWN_AFFILIATION_DICT,
 )
+from .llm_support import llm_enabled, normalize_affiliations
 
 
 def _load_author_profile(scholar_id: str, sections: Optional[List[str]] = None) -> dict:
@@ -211,104 +212,160 @@ def affiliation_invalid(affiliation_name: str) -> bool:
             return True
     return False
 
-def affiliation_text_to_geocode(author_paper_affiliation_tuple_list: List[Tuple[str]], max_attempts: int = 3, geocode_cache_path: str = None) -> List[Tuple[str]]:
+def _geocode_query(geolocator: Nominatim, query: str, max_attempts: int = 3) -> Optional[Tuple]:
+    '''
+    Geocode a single query string via Nominatim and reverse-geocode for metadata.
+    Returns (latitude, longitude, county, city, state, country) or None if not found.
+    '''
+    for attempt in range(max_attempts):
+        try:
+            time.sleep(1)  # Nominatim usage policy: max 1 request/second.
+            geo_location = geolocator.geocode(query)
+            if geo_location is None:
+                # Nominatim is deterministic for a given query; no point retrying.
+                return None
+            # Get the full location metadata that includes county, city, state, country, etc.
+            time.sleep(1)
+            location_metadata = geolocator.reverse(str(geo_location.latitude) + ',' + str(geo_location.longitude), language='en')
+            address = location_metadata.raw['address']
+            return (geo_location.latitude, geo_location.longitude,
+                    address.get('county'), address.get('city'), address.get('state'), address.get('country'))
+        except Exception:
+            time.sleep(2 ** attempt)  # Exponential backoff on errors (e.g., 429).
+            continue
+    return None
+
+def affiliation_text_to_geocode(author_paper_affiliation_tuple_list: List[Tuple[str]], max_attempts: int = 3,
+                                geocode_cache_path: str = None, llm_cache_path: str = None) -> List[Tuple[str]]:
     '''
     Step 4: Convert affiliations in plain text to Geocode.
+
+    Resolution order per unique affiliation:
+      1. Known-affiliation dict (hardcoded major orgs).
+      2. Geocode cache (positive or negative result from a previous run).
+      3. Nominatim on the raw affiliation string.
+      4. [opt-in] LLM normalization -> Nominatim, for the strings that still failed.
+         Active only when OPENAI_API_KEY is set; misses are batched into few calls.
+
+    The rule-based affiliation_invalid() pre-filter is applied only when the LLM
+    path is disabled. When the LLM is enabled we skip it and let every affiliation
+    flow through Nominatim and then the LLM, which is a far better gatekeeper
+    (non-organizations simply normalize to None and get negative-cached).
+
+    Two independent caches make reruns cheap:
+      - geocode_cache: affiliation_name -> (lat, lon, county, city, state, country)
+        for successes, None for known failures (negative caching).
+      - llm_cache: affiliation_name -> [candidate queries] for organizations, None for
+        non-organizations. Persisted right after normalization (before the slow
+        geocoding loop), so the LLM is queried at most once per affiliation even if a
+        run is interrupted, and stays valid even if the geocode cache is cleared.
     '''
-    coordinates_and_info = []
+    use_llm = llm_enabled()
     # NOTE: According to the Nominatim Usage Policy (https://operations.osmfoundation.org/policies/nominatim/),
     # we are explicitly asked not to submit bulk requests on multiple threads.
     # Therefore, we will keep it to a loop instead of multiprocessing.
     geolocator = Nominatim(user_agent='citation_mapper', timeout=10)
 
-    # Load geocode cache: maps affiliation_name -> (latitude, longitude, county, city, state, country)
+    # Load geocode cache: maps affiliation_name -> (latitude, longitude, county, city, state, country) or None.
     geocode_cache = {}
     if geocode_cache_path is not None and os.path.exists(geocode_cache_path):
         geocode_cache = load_cache(geocode_cache_path)
         print('Loaded geocode cache with %d entries from %s.' % (len(geocode_cache), geocode_cache_path))
 
+    # Load LLM normalization cache: maps affiliation_name -> [candidate queries] or None.
+    llm_cache = {}
+    if llm_cache_path is not None and os.path.exists(llm_cache_path):
+        llm_cache = load_cache(llm_cache_path)
+        print('Loaded LLM normalization cache with %d entries from %s.' % (len(llm_cache), llm_cache_path))
+
+    def _save_cache():
+        if geocode_cache_path is not None:
+            save_cache(geocode_cache, geocode_cache_path)
+
     # Find unique affiliations and record their corresponding entries.
     affiliation_map = {}
     for entry_idx, (_, _, _, affiliation_name) in enumerate(author_paper_affiliation_tuple_list):
-        if affiliation_name not in affiliation_map.keys():
-            affiliation_map[affiliation_name] = [entry_idx]
-        else:
-            affiliation_map[affiliation_name].append(entry_idx)
+        affiliation_map.setdefault(affiliation_name, []).append(entry_idx)
 
     num_total_affiliations = len(affiliation_map)
-    num_located_affiliations = 0
+
+    # geocode_result maps affiliation_name -> 6-tuple (located) or None (no coordinates).
+    geocode_result = {}
+    pending_llm = []  # Affiliations that Nominatim could not resolve on the raw string.
     for affiliation_name in tqdm(affiliation_map,
                                  desc='Finding geographic coordinates from %d unique citing affiliations in %d entries' % (
                                      len(affiliation_map), len(author_paper_affiliation_tuple_list)),
                                  total=len(affiliation_map)):
-        if affiliation_invalid(affiliation_name):
-            # If an affiliation is invalid, we will not run geolocator on it.
-            # However, we still record it in the csv, so that the user can choose to manually correct it.
-            corresponding_entries = affiliation_map[affiliation_name]
-            for entry_idx in corresponding_entries:
-                author_name, citing_paper_title, cited_paper_title, affiliation_name = author_paper_affiliation_tuple_list[entry_idx]
-                coordinates_and_info.append((author_name, citing_paper_title, cited_paper_title, affiliation_name,
-                                            '', '', '', '', '', ''))
+        if not use_llm and affiliation_invalid(affiliation_name):
+            # Without the LLM, the rule-based filter skips junk strings (not geocoded,
+            # still recorded blank for manual correction). With the LLM on, we let
+            # everything through and rely on the LLM to reject non-organizations.
+            geocode_result[affiliation_name] = None
         elif affiliation_name in geocode_cache:
-            # Use cached geocode result.
-            latitude, longitude, county, city, state, country = geocode_cache[affiliation_name]
-            corresponding_entries = affiliation_map[affiliation_name]
-            for entry_idx in corresponding_entries:
-                author_name, citing_paper_title, cited_paper_title, affiliation_name = author_paper_affiliation_tuple_list[entry_idx]
-                coordinates_and_info.append((author_name, citing_paper_title, cited_paper_title, affiliation_name,
-                                            latitude, longitude, county, city, state, country))
-            num_located_affiliations += 1
+            # Use cached geocode result (may be None for a previously-failed lookup).
+            geocode_result[affiliation_name] = geocode_cache[affiliation_name]
         else:
-            # Directly enter information if the affiliation is known.
-            geo_location = fill_known_affiliations(affiliation_name)
-            if geo_location is not None:
-                county, city, state, country, latitude, longitude = geo_location
-                corresponding_entries = affiliation_map[affiliation_name]
-                for entry_idx in corresponding_entries:
-                    author_name, citing_paper_title, cited_paper_title, affiliation_name = author_paper_affiliation_tuple_list[entry_idx]
-                    coordinates_and_info.append((author_name, citing_paper_title, cited_paper_title, affiliation_name,
-                                                latitude, longitude, county, city, state, country))
-                geocode_cache[affiliation_name] = (latitude, longitude, county, city, state, country)
-                # This location is successfully recorded.
-                num_located_affiliations += 1
+            known = fill_known_affiliations(affiliation_name)
+            if known is not None:
+                county, city, state, country, latitude, longitude = known
+                geocode_result[affiliation_name] = (latitude, longitude, county, city, state, country)
+                geocode_cache[affiliation_name] = geocode_result[affiliation_name]
             else:
-                for attempt in range(max_attempts):
-                    try:
-                        time.sleep(1)  # Nominatim usage policy: max 1 request/second.
-                        geo_location = geolocator.geocode(affiliation_name)
-                        if geo_location is not None:
-                            # Get the full location metadata that includes county, city, state, country, etc.
-                            time.sleep(1)
-                            location_metadata = geolocator.reverse(str(geo_location.latitude) + ',' + str(geo_location.longitude), language='en')
-                            address = location_metadata.raw['address']
-                            county, city, state, country = None, None, None, None
-                            if 'county' in address:
-                                county = address['county']
-                            if 'city' in address:
-                                city = address['city']
-                            if 'state' in address:
-                                state = address['state']
-                            if 'country' in address:
-                                country = address['country']
+                located = _geocode_query(geolocator, affiliation_name, max_attempts)
+                if located is not None:
+                    geocode_result[affiliation_name] = located
+                    geocode_cache[affiliation_name] = located
+                    _save_cache()
+                else:
+                    pending_llm.append(affiliation_name)
 
-                            corresponding_entries = affiliation_map[affiliation_name]
-                            for entry_idx in corresponding_entries:
-                                author_name, citing_paper_title, cited_paper_title, affiliation_name = author_paper_affiliation_tuple_list[entry_idx]
-                                coordinates_and_info.append((author_name, citing_paper_title, cited_paper_title, affiliation_name,
-                                                            geo_location.latitude, geo_location.longitude,
-                                                            county, city, state, country))
-                            geocode_cache[affiliation_name] = (geo_location.latitude, geo_location.longitude, county, city, state, country)
-                            if geocode_cache_path is not None:
-                                save_cache(geocode_cache, geocode_cache_path)
-                            # This location is successfully recorded.
-                            num_located_affiliations += 1
-                            break
-                    except Exception:
-                        time.sleep(2 ** attempt)  # Exponential backoff on errors (e.g., 429).
-                        continue
+    # Opt-in LLM fallback: batch-normalize the misses, then re-geocode the clean strings.
+    if pending_llm and use_llm:
+        # Only query the LLM for affiliations not already in the normalization cache.
+        to_query = [a for a in pending_llm if a not in llm_cache]
+        if to_query:
+            print('\n%d affiliations unresolved by Nominatim (%d cached, %d to normalize via LLM, batched)...' % (
+                len(pending_llm), len(pending_llm) - len(to_query), len(to_query)))
+            llm_cache.update(normalize_affiliations(to_query))
+            # Persist the (expensive) LLM results immediately, before the slow geocoding
+            # loop, so an interruption never forces re-querying the LLM.
+            if llm_cache_path is not None:
+                save_cache(llm_cache, llm_cache_path)
+        else:
+            print('\n%d affiliations unresolved by Nominatim, all served from LLM cache.' % len(pending_llm))
 
+        for affiliation_name in tqdm(pending_llm, desc='Geocoding LLM-normalized affiliations', total=len(pending_llm)):
+            # Try candidate queries from most specific to coarsest (city-level pin)
+            # until one geocodes.
+            located = None
+            for query in (llm_cache.get(affiliation_name) or []):
+                located = _geocode_query(geolocator, query, max_attempts)
+                if located is not None:
+                    break
+            geocode_result[affiliation_name] = located
+            geocode_cache[affiliation_name] = located  # Negative-cache failures too.
+            _save_cache()  # Incremental save so geocoding progress survives interruption.
+    else:
+        # LLM disabled (or nothing pending): record remaining misses as unlocated.
+        for affiliation_name in pending_llm:
+            geocode_result[affiliation_name] = None
+
+    # Emit one row per original entry, using the resolved coordinates (or blanks).
+    coordinates_and_info = []
+    for affiliation_name, corresponding_entries in affiliation_map.items():
+        located = geocode_result.get(affiliation_name)
+        for entry_idx in corresponding_entries:
+            author_name, citing_paper_title, cited_paper_title, affiliation_name = author_paper_affiliation_tuple_list[entry_idx]
+            if located is None:
+                coordinates_and_info.append((author_name, citing_paper_title, cited_paper_title, affiliation_name,
+                                             '', '', '', '', '', ''))
+            else:
+                latitude, longitude, county, city, state, country = located
+                coordinates_and_info.append((author_name, citing_paper_title, cited_paper_title, affiliation_name,
+                                             latitude, longitude, county, city, state, country))
+
+    num_located_affiliations = sum(1 for located in geocode_result.values() if located is not None)
     print('\nConverted %d/%d affiliations to Geocodes.' % (num_located_affiliations, num_total_affiliations))
-    coordinates_and_info = [item for item in coordinates_and_info if item is not None]  # Filter out empty entries.
     return coordinates_and_info
 
 def export_dict_to_csv(coordinates_and_info: List[Tuple[str]], csv_output_path: str) -> None:
@@ -639,9 +696,13 @@ def generate_citation_map(scholar_id: str,
         # NOTE: Step 4. Convert affiliations in plain text to Geocode.
         if cache_folder is not None:
             geocode_cache_path = os.path.join(cache_folder, scholar_id, 'geocode_cache.pkl')
+            llm_cache_path = os.path.join(cache_folder, scholar_id, 'llm_cache.pkl')
         else:
             geocode_cache_path = None
-        coordinates_and_info = affiliation_text_to_geocode(author_paper_affiliation_tuple_list, geocode_cache_path=geocode_cache_path)
+            llm_cache_path = None
+        coordinates_and_info = affiliation_text_to_geocode(author_paper_affiliation_tuple_list,
+                                                           geocode_cache_path=geocode_cache_path,
+                                                           llm_cache_path=llm_cache_path)
         # Take unique tuples.
         coordinates_and_info = sorted(list(set(coordinates_and_info)))
 

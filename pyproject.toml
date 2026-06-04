@@ -25,6 +25,11 @@ dependencies = [
     "patchright>=1.60.1",
 ]
 
+[project.optional-dependencies]
+# Opt-in LLM-assisted geocoding: normalizes messy affiliation strings before
+# geocoding. Activated only when OPENAI_API_KEY is set. See README.
+llm = ["openai>=1.0.0"]
+
 [project.urls]
 Homepage = "https://github.com/ChenLiu-1996/CitationMap"
 

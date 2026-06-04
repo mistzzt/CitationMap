@@ -69,6 +69,36 @@ if __name__ == '__main__':
     generate_citation_map(scholar_id)
 ```
 
+### &#10024; Optional: LLM-assisted geocoding (better recall).
+
+Many affiliation strings scraped from Google Scholar are too messy for the default
+OpenStreetMap geocoder (acronyms, lab/department prefixes, non-English names, etc.),
+so they end up without a location pin. You can optionally let an **OpenAI-format LLM**
+clean those leftover strings into a `Institution, City, Country` query that the
+geocoder can resolve. The LLM **only normalizes the text** — coordinates always come
+from the geocoder, never from the LLM, to avoid hallucinated locations.
+
+This is **fully opt-in** and off by default. To enable it:
+
+```
+pip install "citation-map[llm]"     # installs the optional `openai` dependency
+export OPENAI_API_KEY="sk-..."      # e.g. via .envrc / direnv (see .envrc.example)
+```
+
+Optional environment variables:
+- `OPENAI_BASE_URL` — point at any OpenAI-compatible endpoint (Azure, vLLM, Together, ...). Include the version path (usually `/v1`); the SDK appends `chat/completions`.
+- `OPENAI_MODEL` — model name (defaults to `gpt-4o-mini`).
+- `OPENAI_REASONING_EFFORT` — for reasoning-capable models (`gpt-5.x`, o-series); defaults to `minimal` to keep normalization fast. Set empty to omit it for endpoints that don't support the parameter.
+
+When `OPENAI_API_KEY` is set, only the affiliations the geocoder failed to resolve are
+sent to the LLM, **batched** into a few calls to keep cost low. LLM results are cached
+separately (`cache/<scholar_id>/llm_cache.pkl`) and persisted before geocoding, so each
+affiliation is normalized at most once — reruns never re-query the LLM, even if
+interrupted or if the geocode cache is cleared.
+Enabling the LLM also **bypasses the rule-based junk filter** — the LLM itself decides
+what is a real organization (bare titles/fields like "Researcher" or "Computer Science"
+normalize to nothing and are skipped), which both raises recall and avoids bogus pins.
+
 ## Expected Outcome
 You will be given an **HTML file** as the output of the script.
 

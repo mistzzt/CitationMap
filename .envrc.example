@@ -1,0 +1,26 @@
+# Optional: LLM-assisted geocoding.
+#
+# When OPENAI_API_KEY is set, affiliation strings that the OpenStreetMap
+# (Nominatim) geocoder cannot resolve are normalized by an OpenAI-format LLM into
+# a clean "Institution, City, Country" query and re-geocoded. The LLM only cleans
+# the text; coordinates always come from the geocoder. With the LLM enabled, the
+# rule-based junk filter is also bypassed -- the LLM decides what is a real
+# organization (non-orgs normalize to null and are skipped).
+#
+# Requires the optional extra:  pip install "citation-map[llm]"  (or: uv sync --extra llm)
+#
+# Copy this file to `.envrc` and fill in your key, then run `direnv allow`.
+
+export OPENAI_API_KEY="sk-..."
+
+# Optional: point at any OpenAI-compatible endpoint (Azure, vLLM, Together, etc.).
+# NOTE: include the version path (usually `/v1`); the SDK appends `chat/completions`.
+# export OPENAI_BASE_URL="https://api.openai.com/v1"
+
+# Optional: model name. Defaults to gpt-4o-mini.
+# export OPENAI_MODEL="gpt-4o-mini"
+
+# Optional: reasoning effort for reasoning-capable models (gpt-5.x, o-series).
+# Defaults to "minimal" to keep normalization fast/cheap. Set empty to omit the
+# parameter for endpoints that don't support it.
+# export OPENAI_REASONING_EFFORT="minimal"
