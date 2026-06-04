@@ -22,7 +22,7 @@ dependencies = [
     "scholarly>=1.7.11",
     "setuptools>=82.0.1",
     "tqdm>=4.67.3",
-    "patchright>=1.58.0",
+    "patchright>=1.60.1",
 ]
 
 [project.urls]
