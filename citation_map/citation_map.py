@@ -397,7 +397,7 @@ def create_map(coordinates_and_info: List[Tuple[str]], pin_colorful: bool = True
 
     For authors under the same affiliations, they will be displayed in the same pin.
     '''
-    citation_map = folium.Map(location=[20, 0], zoom_start=2)
+    citation_map = folium.Map(location=[20, 0], zoom_start=2, tiles='CartoDB positron')
 
     # Find unique affiliations and record their corresponding entries.
     affiliation_map = {}
