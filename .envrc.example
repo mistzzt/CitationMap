@@ -1,0 +1,18 @@
+# Copy to `.envrc`, fill in your key, then run `direnv allow`.
+use flake path:.
+
+# Optional LLM-assisted geocoding. Setting a key enables it.
+# Requires the optional extra: pip install "citation-map[llm]" (the flake already provides it).
+export OPENAI_API_KEY="sk-..."
+
+# OpenAI-compatible endpoint, including the version path.
+# export OPENAI_BASE_URL="https://api.openai.com/v1"
+
+# Model name. Defaults to gpt-4o-mini.
+# export OPENAI_MODEL="gpt-4o-mini"
+
+# Reasoning effort for reasoning models. Defaults to "minimal"; set empty to omit it.
+# export OPENAI_REASONING_EFFORT="minimal"
+
+# Run discovery through a Selenium container instead of local Chrome.
+# export CITATION_MAP_SELENIUM_URL="http://127.0.0.1:4444"

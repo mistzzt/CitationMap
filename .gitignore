@@ -22,4 +22,9 @@ build/
 dist/
 *.egg-info/
 cache/
+
+# Local environment (API keys)
+.envrc
+.env
+.direnv/
 friend_results/

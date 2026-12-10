@@ -91,6 +91,17 @@ Chrome now starts in a separate temporary profile, and CitationMap connects to t
 
 Repeat these steps if another CAPTCHA appears.
 
+### &#10024; Optional: LLM-assisted geocoding.
+
+Affiliation text on Google Scholar profiles is often too messy for the OpenStreetMap (Nominatim) geocoder: job titles, acronyms, typos, lab names, and non-English text cause missing pins, and generic words such as "Technology" can match unrelated places. When `OPENAI_API_KEY` is set, an OpenAI-compatible LLM first rewrites every affiliation into an `Organization, City, Country` query, then the geocoder tries `Organization, City, Country`, `City, Country`, and `Country` in that order. The LLM only rewrites text; coordinates always come from the geocoder. Strings that name no organization (for example "Researcher" or "Unknown affiliation") are skipped, replacing the rule-based filter.
+
+```
+pip install "citation-map[llm]"
+export OPENAI_API_KEY="sk-..."   # or copy .envrc.example to .envrc and use direnv
+```
+
+Optional environment variables: `OPENAI_BASE_URL` (any OpenAI-compatible endpoint, including the `/v1` path), `OPENAI_MODEL` (default `gpt-4o-mini`), and `OPENAI_REASONING_EFFORT` (default `minimal`; set it empty to omit the parameter). Affiliations are sent in batches of 25. Results are cached in `cache/llm_affiliations_v1.pkl` after each batch, so each affiliation is sent at most once; a failed batch stops the run and is retried on the next run.
+
 
 ## Example Outcome
 You will be given an **HTML file** as the output of the script.

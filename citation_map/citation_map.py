@@ -18,6 +18,7 @@ from geopy.extra.rate_limiter import RateLimiter
 from geopy.geocoders import Nominatim
 from tqdm import tqdm
 
+from .llm_support import llm_enabled, normalize_affiliations
 from .scholarly_support import (
     KNOWN_AFFILIATION_DICT,
     NO_AUTHOR_FOUND_STR,
@@ -34,6 +35,7 @@ CitingAuthorPaper = Tuple[str, str, str]
 AuthorPaperAffiliation = Tuple[str, str, str, str]
 # CSV reloads can represent missing fields as NaN, while fresh rows use empty strings.
 LocationValue = Union[str, float, None]
+GeocodedFields = Tuple[float, float, str, str, str, str]
 GeocodedCitation = Tuple[
     str, str, str, str,
     LocationValue, LocationValue, LocationValue,
@@ -178,20 +180,47 @@ def affiliation_invalid(affiliation_name: str) -> bool:
     name = ' '.join(affiliation_name.split()).casefold()
     return not name or name in invalid_affiliation_set
 
+def _location_fields(location: Any) -> GeocodedFields:
+    address = location.raw.get('address', {})
+    return (location.latitude, location.longitude, address.get('county', ''),
+            address.get('city') or address.get('town') or address.get('village', ''),
+            address.get('state', ''), address.get('country', ''))
+
+def _normalize_with_llm(affiliation_names: List[str], llm_cache_path: Optional[str]) -> dict:
+    """Return {affiliation: candidate queries or None}, querying the LLM only for uncached names."""
+    cached = load_cache(llm_cache_path) if llm_cache_path and os.path.exists(llm_cache_path) else {}
+    pending = [name for name in affiliation_names if name not in cached]
+    print('LLM normalization: %d cached, %d remaining.' % (len(affiliation_names) - len(pending), len(pending)))
+
+    def remember(results):
+        cached.update(results)
+        if llm_cache_path:
+            save_cache(cached, llm_cache_path)
+
+    if pending:
+        normalize_affiliations(pending, on_batch=remember)
+    return cached
+
 def affiliation_text_to_geocode(author_paper_affiliation_tuple_list: List[AuthorPaperAffiliation],
                                 max_attempts: int = 3,
-                                progress_cache_path: Optional[str] = None) -> List[GeocodedCitation]:
-    """Geocode unique affiliations sequentially, caching each completed lookup.
-
-    Ctrl+C propagates normally. Transient failures are retried but not cached;
-    unresolved entries remain in the CSV with empty location fields.
-    """
+                                progress_cache_path: Optional[str] = None,
+                                llm_cache_path: Optional[str] = None) -> List[GeocodedCitation]:
+    """Geocode unique affiliations sequentially, caching LLM rewrites and completed lookups.
+    With OPENAI_API_KEY set, LLM-written queries replace raw text and the rule-based filter."""
     if not isinstance(max_attempts, int) or max_attempts < 1:
         raise ValueError('max_attempts must be a positive integer')
     cached = load_cache(progress_cache_path) if progress_cache_path and os.path.exists(progress_cache_path) else {}
     affiliation_map = {}
     for entry in author_paper_affiliation_tuple_list:
         affiliation_map.setdefault(entry[3], []).append(entry)
+
+    use_llm = llm_enabled()
+    normalized = {}
+    if use_llm:
+        normalized = _normalize_with_llm(
+            [name for name in affiliation_map
+             if name != NO_AUTHOR_FOUND_STR and fill_known_affiliations(name) is None],
+            llm_cache_path)
 
     coordinates_and_info = []
     num_located_affiliations = 0
@@ -200,38 +229,41 @@ def affiliation_text_to_geocode(author_paper_affiliation_tuple_list: List[Author
                    timeout=10, adapter_factory=partial(RequestsAdapter, max_retries=0)) as geolocator:
         geocode = RateLimiter(geolocator.geocode, min_delay_seconds=1.1,
                               max_retries=0, swallow_exceptions=False)
+
+        def geocode_query(query: str) -> Optional[GeocodedFields]:
+            key = ' '.join(query.split()).casefold()
+            if key in cached:
+                return cached[key]
+            for attempt in range(max_attempts):
+                try:
+                    location = geocode(query, addressdetails=True, language='en')
+                except (GeocoderTimedOut, GeocoderUnavailable) as error:
+                    tqdm.write('Geocoding attempt %d/%d failed for %s: %s' % (
+                        attempt + 1, max_attempts, query, error))
+                    if attempt + 1 < max_attempts:
+                        time.sleep(2 ** attempt)
+                    continue
+                # Also remember successful queries with no match.
+                cached[key] = _location_fields(location) if location is not None else None
+                if progress_cache_path:
+                    save_cache(cached, progress_cache_path)
+                return cached[key]
+            return None
+
         for affiliation_name, entries in tqdm(affiliation_map.items(),
                                               desc='Finding geographic coordinates for unique affiliations',
                                               total=len(affiliation_map)):
-            key = ' '.join(affiliation_name.split()).casefold()
             fields = None
-            if affiliation_invalid(affiliation_name):
+            if affiliation_name == NO_AUTHOR_FOUND_STR:
                 pass
             elif (known_affiliation := fill_known_affiliations(affiliation_name)) is not None:
                 county, city, state, country, latitude, longitude = known_affiliation
                 fields = (latitude, longitude, county, city, state, country)
-            elif key in cached:
-                fields = cached[key]
-            else:
-                for attempt in range(max_attempts):
-                    try:
-                        location = geocode(affiliation_name, addressdetails=True, language='en')
-                    except (GeocoderTimedOut, GeocoderUnavailable) as error:
-                        tqdm.write('Geocoding attempt %d/%d failed for %s: %s' % (
-                            attempt + 1, max_attempts, affiliation_name, error))
-                        if attempt + 1 < max_attempts:
-                            time.sleep(2 ** attempt)
-                        continue
-                    # Address details in the forward response eliminate a reverse request.
-                    if location is not None:
-                        address = location.raw.get('address', {})
-                        fields = (location.latitude, location.longitude, address.get('county', ''),
-                                  address.get('city') or address.get('town') or address.get('village', ''),
-                                  address.get('state', ''), address.get('country', ''))
-                    cached[key] = fields  # Also remember successful queries with no match.
-                    if progress_cache_path:
-                        save_cache(cached, progress_cache_path)
-                    break
+            elif use_llm or not affiliation_invalid(affiliation_name):
+                queries = normalized.get(affiliation_name) if use_llm else [affiliation_name]
+                for query in queries or []:
+                    if (fields := geocode_query(query)) is not None:
+                        break
             if fields is not None:
                 num_located_affiliations += 1
             else:
@@ -240,6 +272,24 @@ def affiliation_text_to_geocode(author_paper_affiliation_tuple_list: List[Author
     print('\nConverted %d/%d affiliations to Geocodes.' % (
         num_located_affiliations, len(affiliation_map)))
     return coordinates_and_info
+
+def drop_redundant_affiliation_rows(coordinates_and_info: List[GeocodedCitation]) -> List[GeocodedCitation]:
+    """Per citation and author, drop unlocated variants if any is located,
+    and keep only the shortest affiliation text among variants at the same coordinates."""
+    groups = {}
+    for row in coordinates_and_info:
+        groups.setdefault(row[:3], []).append(row)
+    kept = []
+    for rows in groups.values():
+        located = [row for row in rows if not (pd.isna(row[4]) or row[4] == '')]
+        if not located:
+            kept.extend(rows)
+            continue
+        by_coordinates = {}
+        for row in sorted(located, key=lambda row: (len(row[3]), row[3])):
+            by_coordinates.setdefault((row[4], row[5]), row)
+        kept.extend(by_coordinates.values())
+    return kept
 
 def export_dict_to_csv(coordinates_and_info: List[GeocodedCitation], csv_output_path: str) -> None:
     '''
@@ -557,10 +607,12 @@ def generate_citation_map(scholar_id: str,
 
         # NOTE: Step 4. Convert affiliations in plain text to Geocode.
         geocode_cache_path = os.path.join(cache_folder, 'geocodes_v1.pkl') if cache_folder is not None else None
+        llm_cache_path = os.path.join(cache_folder, 'llm_affiliations_v1.pkl') if cache_folder is not None else None
         coordinates_and_info = affiliation_text_to_geocode(
-            author_paper_affiliation_tuple_list, progress_cache_path=geocode_cache_path)
+            author_paper_affiliation_tuple_list, progress_cache_path=geocode_cache_path,
+            llm_cache_path=llm_cache_path)
         # Take unique tuples.
-        coordinates_and_info = sorted(list(set(coordinates_and_info)))
+        coordinates_and_info = sorted(set(drop_redundant_affiliation_rows(coordinates_and_info)))
 
         # NOTE: Step 5.1. Export csv file recording citation information.
         export_dict_to_csv(coordinates_and_info, csv_output_path)
